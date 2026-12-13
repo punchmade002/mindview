@@ -1,0 +1,33 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; frame-src http://localhost:* http://127.0.0.1:*; connect-src 'none'">
+<title>MindView</title>
+<link rel="stylesheet" href="main.css">
+</head>
+<body>
+<div id="app">
+  <div id="stage">
+    <div id="plan"></div>
+    <div id="read"></div>
+    <svg id="flake" viewBox="-560 -560 1120 1120" role="img" aria-label="Agents as snowflake arms"></svg>
+  </div>
+  <div id="dock">
+    <div id="log" aria-live="polite"></div>
+    <div id="asks"></div>
+    <form id="ask" autocomplete="off">
+      <div id="pal" role="listbox"></div>
+      <input id="q" aria-label="Ask or command">
+    </form>
+    <div class="keys" id="keys"></div>
+  </div>
+</div>
+<div id="drawer" aria-hidden="true">
+  <div class="dh"><div><h2 id="dtitle"></h2><div id="dsub" class="st"></div><div id="hdact"></div></div><button id="dclose" aria-label="Close">×</button></div>
+  <div id="tabs" role="tablist"></div>
+  <div id="dmain"></div>
+</div>
+<script src="main.js"></script>
+</body>
+</html>
