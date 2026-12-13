@@ -1,8 +1,11 @@
 // The fleet: every agent, the asks waiting on the user, plan limits and dev-server ports.
 
+import { mkdirSync } from 'node:fs';
 import { createServer, request } from 'node:http';
-import type { Ask, ChatItem, FleetSnapshot, PlanLimits } from '../shared/types';
-import { Agent } from './agent';
+import type { AgentKind, Ask, ChatItem, FleetSnapshot, PlanLimits } from '../shared/types';
+import { Agent, TRANSCRIPTS, type Scraper } from './agent';
+import { diff } from './git';
+import { EDUCATOR_TASK } from './kinds';
 import { addWorktree, changedCount, removeWorktree, slugify } from './git';
 import { readConfig } from './store';
 
@@ -38,6 +41,7 @@ export class Fleet {
   constructor(
     private readonly emit: (s: FleetSnapshot) => void,
     private readonly emitChat: (agentId: string, item: ChatItem) => void,
+    private readonly scrape?: Scraper,
   ) {
     setInterval(() => void this.pollServers(), 4000);
   }
@@ -58,12 +62,31 @@ export class Fleet {
     throw new Error('No free port between 5170 and 5370');
   }
 
-  async spawn(task: string, repo: string, claudePath: string): Promise<Agent> {
+  // A heretic aimed at an agent ("3", "agent 3") reads that agent's worktree and diff.
+  private async heretic(task: string): Promise<{ task: string; dirs?: string[] }> {
+    const m = task.trim().match(/^(?:agent\s*)?([1-9])\b\s*(.*)$/i);
+    const target = m ? this.agents[Number(m[1]) - 1] : undefined;
+    if (!target) return { task: `Tear this apart: ${task}` };
+    const d = (await diff(target.worktree)).slice(0, 40000);
+    return {
+      task: `Tear apart agent ${target.n}'s work. Its task was: "${target.task}". Its worktree is ${target.worktree} (branch ${target.branch}); read it there and run what you need. ${m![2] ? 'Focus: ' + m![2] + '. ' : ''}Its uncommitted diff:\n\n${d || '(none; check git log on its branch)'}`,
+      dirs: [target.worktree],
+    };
+  }
+
+  async spawn(task: string, repo: string, claudePath: string, kind: AgentKind = 'builder'): Promise<Agent> {
     const live = this.agents.filter((a) => a.status !== 'stopped' && a.status !== 'error').length;
     const cap = readConfig().maxAgents;
     if (live >= cap) throw new Error(`${cap} agents are running, the cap for your plan. Archive one first, or raise maxAgents in ~/.mindview/config.json.`);
+    let dirs: string[] | undefined;
+    if (kind === 'heretic') ({ task, dirs } = await this.heretic(task));
+    if (kind === 'educator') {
+      mkdirSync(TRANSCRIPTS, { recursive: true });
+      task = EDUCATOR_TASK(TRANSCRIPTS) + (task ? ` Focus on: ${task}` : '');
+      dirs = [TRANSCRIPTS];
+    }
     this.seq += 1;
-    const slug = slugify(task);
+    const slug = slugify(kind === 'builder' ? task : `${kind} ${task}`);
     const { path, branch } = await addWorktree(repo, String(this.seq), slug);
     const port = await this.nextPort();
     let agent!: Agent;
@@ -82,7 +105,7 @@ export class Fleet {
         this.limits = { ...this.limits, ...l };
         this.changed();
       },
-    });
+    }, kind, { dirs, scrape: this.scrape });
     this.agents.push(agent);
     this.renumber();
     agent.start();

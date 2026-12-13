@@ -3,7 +3,7 @@
 import '@xterm/xterm/css/xterm.css';
 import './style.css';
 import { Terminal } from '@xterm/xterm';
-import type { AgentView, ChatItem, FleetSnapshot, MindViewApi, Setup } from '../shared/types';
+import type { AgentKind, AgentView, ChatItem, ContextReport, FleetSnapshot, MindViewApi, Setup } from '../shared/types';
 
 declare global {
   interface Window {
@@ -15,13 +15,14 @@ const mv = window.mindview;
 const $ = <T extends HTMLElement = HTMLElement>(s: string) => document.querySelector(s) as T;
 const esc = (s: unknown) => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]!);
 const C = { ink: 'oklch(.95 .004 280)', line: 'oklch(.36 .008 280)', hot: 'oklch(.7 .19 15)' };
+const KL: Record<AgentKind, string> = { builder: 'Builder', researcher: 'Researcher', educator: 'Educator', heretic: 'Heretic' };
 const LBL: Record<AgentView['status'], string> = { starting: 'Starting', working: 'Working', waiting: 'Waiting on you', idle: 'Idle', stopped: 'Stopped', error: 'Error' };
 
 let setup: Setup;
 let snap: FleetSnapshot = { agents: [], asks: [], limits: { fiveHour: null, sevenDay: null, status: 'unknown', available: false } };
 let hover: string | null = null;
 let open: { agent?: string; tool?: 'localhost' | 'review' | 'rules' } | null = null;
-type Tab = 'chat' | 'diff' | 'shell' | 'browser';
+type Tab = 'chat' | 'diff' | 'shell' | 'browser' | 'context';
 let tab: Tab = 'chat';
 const chats = new Map<string, ChatItem[]>();
 let term: Terminal | null = null;
@@ -59,10 +60,7 @@ function draw() {
       fade = hover && !on,
       w = a.status === 'waiting';
     let d = '';
-    for (let j = 0; j < k; j++) {
-      const y = j < lit;
-      d += `<circle cx="${R0 + j * st}" cy="0" r="${y ? 18 - j * 0.8 : 11 - j * 0.45}" ${y ? `fill="${C.ink}"` : `fill="none" stroke="${C.line}" stroke-width="3"`}/>`;
-    }
+    for (let j = 0; j < k; j++) d += unit(a.kind, R0 + j * st, j, j < lit, st);
     if (w) d += `<circle cx="${RM + 40}" cy="0" r="7" fill="${C.hot}"/>`;
     const dim = a.status === 'idle' || a.status === 'stopped' ? 0.55 : 1;
     g += `<g transform="rotate(${ang})" class="arm" data-id="${a.id}" style="cursor:pointer" opacity="${fade ? 0.25 : dim}">${d}<rect x="${R0 - 20}" y="-40" width="${RM - R0 + 80}" height="80" fill="transparent"/></g>`;
@@ -74,6 +72,25 @@ function draw() {
   g += `<g id="core" style="cursor:pointer"><circle r="56" fill="none" stroke="${C.line}" stroke-width="3"/><circle r="30" fill="${C.ink}"/></g>`;
   svg.innerHTML = g;
   sizeText();
+}
+// One unit of an arm. Lit units show context used. Each class of agent has its own shape, all white.
+function unit(kind: AgentKind, x: number, j: number, lit: boolean, st: number): string {
+  const paint = lit ? `fill="${C.ink}"` : `fill="none" stroke="${C.line}" stroke-width="3"`;
+  if (kind === 'researcher') {
+    const w = st * 0.62,
+      h = lit ? 26 - j * 1.2 : 16 - j * 0.6;
+    return `<rect x="${x - w / 2}" y="${-h / 2}" width="${w}" height="${h}" rx="${h / 2}" ${paint}/>`;
+  }
+  if (kind === 'educator') {
+    const r = lit ? 19 - j * 0.85 : 12 - j * 0.5;
+    return `<rect x="${-r}" y="${-r}" width="${2 * r}" height="${2 * r}" rx="2" transform="translate(${x} 0) rotate(45)" ${paint}/>`;
+  }
+  if (kind === 'heretic') {
+    const h = lit ? 22 - j * 0.9 : 15 - j * 0.6,
+      w = h * 0.8;
+    return `<polyline points="${x - w / 2},${-h} ${x + w / 2},0 ${x - w / 2},${h}" fill="none" stroke="${lit ? C.ink : C.line}" stroke-width="${lit ? 8 : 3}" stroke-linejoin="miter" stroke-linecap="square"/>`;
+  }
+  return `<circle cx="${x}" cy="0" r="${lit ? 18 - j * 0.8 : 11 - j * 0.45}" ${paint}/>`;
 }
 function sizeText() {
   const fs = (17 * 1120) / (svg.clientWidth || 600);
@@ -113,7 +130,7 @@ function renderRead() {
     el.innerHTML = snap.agents.length ? `<div class="st">${snap.agents.length} agents · ${usd(cost)} in API terms</div>` : '';
     return;
   }
-  el.innerHTML = `<div><h2>${a.n}</h2><div class="st ${a.status}">${LBL[a.status]}. ${esc(a.last)}</div></div>
+  el.innerHTML = `<div><h2>${a.n} <span class="kind">${KL[a.kind]}</span></h2><div class="st ${a.status}">${LBL[a.status]}. ${esc(a.last)}</div></div>
   <div class="sel">${esc(a.task)}</div>
   <dl>
    <div><dt>Context</dt><dd>${a.context ? `<span class="num">${Math.round(a.context.used / 1000)}k / ${Math.round(a.context.max / 1000)}k</span><div class="bar"><b class="${pct(a) > 0.8 ? 'hot' : ''}" style="width:${pct(a) * 100}%"></b></div>` : '<span class="dim">After its first reply</span>'}</dd></div>
@@ -167,7 +184,10 @@ $('#asks').addEventListener('click', (e) => {
 // ── palette and ask line ──
 type Cmd = [string, string, string, (rest: string) => void];
 const CMDS: Cmd[] = [
-  ['/new', 'Start an agent on a task', 'N', (rest) => (rest ? void spawn(rest) : prefill('/new '))],
+  ['/new', 'Start a builder on a task', 'N', (rest) => (rest ? void spawn(rest) : prefill('/new '))],
+  ['/research', 'Start a researcher: finds information and examples on the web', '', (rest) => (rest ? void spawn(rest, 'researcher') : prefill('/research '))],
+  ['/heretic', 'Start a heretic on an agent (“3”) or an idea', '', (rest) => (rest ? void spawn(rest, 'heretic') : prefill('/heretic '))],
+  ['/educate', 'Start an educator now: turns repeated work into skills (also runs daily)', '', (rest) => void spawn(rest, 'educator')],
   ['/repo', 'Choose the git repo agents work in', '', () => void pickRepo()],
   ['/localhost', 'Dev servers by agent', 'L', () => openTool('localhost')],
   ['/review', 'Every agent’s changes in one place', 'R', () => openTool('review')],
@@ -244,12 +264,12 @@ function linkNumbers(html: string) {
     return a ? m.replace(d, who(a)) : m;
   });
 }
-async function spawn(task: string) {
+async function spawn(task: string, kind: AgentKind = 'builder') {
   if (!setup.repo) {
     say('Choose a repo first.');
     if (!(await pickRepo())) return;
   }
-  const r = await mv.spawn(task);
+  const r = await mv.spawn(task, kind);
   if (!r.ok) say(esc(r.error ?? 'Could not start the agent.'));
 }
 async function pickRepo() {
@@ -273,19 +293,27 @@ function placeholder() {
       : snap.agents.length
         ? 'Ask about your agents, or /new for another'
         : 'What should the first agent do?';
-  $('#keys').textContent = snap.agents.length ? `1–${Math.min(9, snap.agents.length)} open an agent · / commands · N new · L localhost · R review` : '/ commands';
+  $('#keys').textContent = open?.agent
+    ? 'C chat · D diff · T shell · B browser · X context · Esc or click outside to close'
+    : snap.agents.length
+      ? `1–${Math.min(9, snap.agents.length)} open an agent · / commands · N new · L localhost · R review`
+      : '/ commands';
 }
 
 // ── drawer ──
 const D = $('#drawer');
 function showDrawer() {
+  document.body.classList.add('drawer');
   D.classList.add('on');
   D.setAttribute('aria-hidden', 'false');
+  placeholder();
 }
 function closeDrawer() {
   open = null;
+  document.body.classList.remove('drawer');
   D.classList.remove('on');
   D.setAttribute('aria-hidden', 'true');
+  if (setup) placeholder();
 }
 $('#dclose').onclick = closeDrawer;
 async function openAgent(id: string, t: Tab = 'chat') {
@@ -305,13 +333,15 @@ const TABS: Array<[Tab, string]> = [
   ['diff', 'Diff'],
   ['shell', 'Shell'],
   ['browser', 'Browser'],
+  ['context', 'Context'],
 ];
+const TAB_KEYS: Record<string, Tab> = { c: 'chat', d: 'diff', t: 'shell', b: 'browser', x: 'context' };
 function renderHead(a: AgentView) {
   $('#dtitle').textContent = String(a.n);
   $('#dsub').className = 'st ' + a.status;
-  $('#dsub').textContent = `${LBL[a.status]}. ${a.task}`;
+  $('#dsub').textContent = `${KL[a.kind]} · ${LBL[a.status]}. ${a.task}`;
   $('#hdact').innerHTML = `<code class="dim">${esc(a.branch)} · :${a.port}</code><button class="tb" data-act="undo" ${a.checkpoints ? '' : 'disabled'}>Undo last message</button><button class="tb" data-act="stop">Stop</button><button class="tb" data-act="archive">Archive</button>`;
-  $('#tabs').innerHTML = TABS.map((t) => `<button class="tb" role="tab" data-tab="${t[0]}" aria-selected="${tab === t[0]}">${t[1]}</button>`).join('');
+  $('#tabs').innerHTML = TABS.map((t) => `<button class="tb" role="tab" data-tab="${t[0]}" aria-selected="${tab === t[0]}" title="Key ${Object.keys(TAB_KEYS).find((k) => TAB_KEYS[k] === t[0])!.toUpperCase()}">${t[1]}</button>`).join('');
 }
 function renderDrawer() {
   const m = $('#dmain');
@@ -341,6 +371,12 @@ function renderDrawer() {
       void mv.diff(a.id).then((d) => {
         const p = document.getElementById('dpane');
         if (p) p.innerHTML = d ? renderDiff(d) : '<div class="empty">No changes yet.</div>';
+      });
+    } else if (tab === 'context') {
+      m.innerHTML = `<div class="pane" id="cpane"><div class="dim">Reading agent ${a.n}’s session…</div></div>`;
+      void mv.context(a.id).then((r) => {
+        const p = document.getElementById('cpane');
+        if (p && open?.agent === a.id && tab === 'context') p.innerHTML = r ? renderContext(r) : '<div class="empty">This agent has ended.</div>';
       });
     } else if (tab === 'shell') {
       m.innerHTML = `<div id="term"></div>`;
@@ -378,6 +414,37 @@ function renderDrawer() {
     m.innerHTML = `<div class="pane"><pre class="sel">${esc(setup.rules)}</pre></div>`;
   }
 }
+// ── context: everything that shapes the agent ──
+const kt = (n: number) => (n >= 1000 ? (n / 1000).toFixed(n >= 10000 ? 0 : 1) + 'k' : String(n));
+function rows(list: Array<[string, string]>, empty = 'None') {
+  return list.length ? list.map(([l, r]) => `<div class="cr"><span>${l}</span><span class="num dim">${r}</span></div>`).join('') : `<div class="dim">${empty}</div>`;
+}
+function renderContext(r: ContextReport) {
+  const max = r.max || 1;
+  const used = r.categories.filter((c) => c.kind !== 'free' && c.tokens > 0).sort((x, y) => y.tokens - x.tokens);
+  const facts = [r.model, r.permissionMode && `${r.permissionMode} permissions`, r.claudeVersion && `Claude Code ${r.claudeVersion}`, r.outputStyle && r.outputStyle !== 'default' && `${r.outputStyle} style`].filter(Boolean).join(' · ');
+  return `${r.error ? `<div class="hot">${esc(r.error)}</div>` : ''}
+  <div class="dim">${esc(facts)}</div><div class="dim"><code>${esc(r.cwd)}</code></div>
+  <div class="sec">Context window</div>
+  ${r.used != null ? `<div class="pl"><span><b>${kt(r.used)}</b> of ${kt(max)} used</span><span>${r.autoCompactAt ? 'compacts at ' + kt(r.autoCompactAt) : 'no auto-compact'}</span></div><div class="bar"><b class="${r.used / max > 0.8 ? 'hot' : ''}" style="width:${(r.used / max) * 100}%"></b></div>` : '<div class="dim">After its first reply</div>'}
+  ${used.map((c) => `<div class="cr"><span>${esc(c.name)}</span><span class="num dim">${kt(c.tokens)}</span><div class="bar"><b style="width:${(c.tokens / max) * 100}%"></b></div></div>`).join('')}
+  ${r.messages.length ? `<div class="sec">Conversation</div>${rows(r.messages.map((x) => [esc(x.name), kt(x.tokens)]))}` : ''}
+  <div class="sec">System prompt</div>
+  ${rows(r.promptSections.map((x) => [esc(x.name), kt(x.tokens)]), 'Sections appear after its first reply')}
+  <details><summary>Added by MindView, for this ${KL[r.kind].toLowerCase()}</summary><pre class="sel">${esc(r.mindviewPrompt)}</pre></details>
+  <div class="sec">Project memory</div>
+  ${r.memory.length ? r.memory.map((f) => `<details><summary><code>${esc(f.path)}</code> <span class="dim">${esc(f.type)} · ${kt(f.tokens)}</span></summary>${f.text == null ? '<div class="dim">Not shown: unreadable or behind the privacy fence.</div>' : `<pre class="sel">${esc(f.text)}</pre>`}</details>`).join('') : '<div class="dim">No CLAUDE.md or memory files loaded.</div>'}
+  <div class="sec">Skills</div>${rows(r.skills.map((x) => [esc(x.name), `${esc(x.source)} · ${kt(x.tokens)}`]))}
+  <div class="sec">Subagents</div>${rows(r.subagents.map((x) => [esc(x.name), `${esc(x.source)} · ${kt(x.tokens)}`]))}
+  <div class="sec">MCP servers</div>${rows(r.mcp.map((x) => [esc(x.server), `${x.tools} tools · ${kt(x.tokens)}`]))}
+  <div class="sec">Built-in tools</div><div class="dim">${r.tools.map((t) => esc(t.name)).join(', ') || 'None'}</div>
+  <div class="sec">Hooks</div>
+  <div class="dim">${r.projectHooks ? 'The repo’s own hooks run for this agent.' : 'The repo’s own hooks are off for MindView agents. Set projectHooks to true in ~/.mindview/config.json to run them.'}</div>
+  ${rows(r.hooks.map((h) => [`<code>${esc(h.text)}</code>`, `${esc(h.event)} · ${esc(h.source)}${h.off ? ' · off' : ''}`]), 'No hooks from settings files')}
+  <div class="sec">Permission rules</div>${rows(r.permissions.map((x) => [`<code>${esc(x.rule)}</code>`, `${x.behavior} · ${esc(x.source)}`]))}
+  <div class="sec">Privacy fence</div><div class="dim">${r.fence.map((f) => `<code>${esc(f)}</code>`).join(' &nbsp; ')}</div>
+  <div class="sec"><button class="tb go" id="crefresh">Refresh</button></div>`;
+}
 function filesIn(d: string) {
   return [...d.matchAll(/^diff --git a\/(\S+)|^new file {2}(.+)$/gm)].map((x) => x[1] ?? x[2]);
 }
@@ -390,6 +457,7 @@ function renderDiff(d: string) {
 }
 $('#dmain').addEventListener('click', (e) => {
   const t = e.target as HTMLElement;
+  if (t.id === 'crefresh') return renderDrawer();
   if (t.dataset.browse) return void openAgent(t.dataset.browse, 'browser');
   const w = t.closest('.who') as HTMLElement | null;
   if (w?.dataset.id) void openAgent(w.dataset.id);
@@ -491,12 +559,29 @@ document.addEventListener('keydown', (e) => {
     e.preventDefault();
     return prefill('/');
   }
-  if (/^[1-9]$/.test(e.key) && snap.agents[Number(e.key) - 1]) return void openAgent(snap.agents[Number(e.key) - 1].id);
+  if (/^[1-9]$/.test(e.key) && snap.agents[Number(e.key) - 1]) return void openAgent(snap.agents[Number(e.key) - 1].id, open?.agent ? tab : 'chat');
+  const tk = TAB_KEYS[e.key.toLowerCase()];
+  if (tk && open?.agent) {
+    tab = tk;
+    return renderDrawer();
+  }
   const c = CMDS.find((x) => x[2] && x[2].toLowerCase() === e.key.toLowerCase());
   if (c) {
     e.preventDefault();
     c[3]('');
   }
+});
+
+// ── click the background to get out ──
+// Anything that is not a control, an arm, the drawer or the ask line closes the open panel and palette.
+document.addEventListener('pointerdown', (e) => {
+  const t = e.target as Element;
+  if (!t.closest('#ask') && $('#pal').classList.contains('on')) {
+    q.value = '';
+    renderPal();
+  }
+  if (!open || t.closest('#drawer,.arm,#core,button,a,input,textarea,form,summary,.who,#asks')) return;
+  closeDrawer();
 });
 
 // ── live updates ──

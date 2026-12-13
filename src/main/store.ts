@@ -14,6 +14,7 @@ mkdirSync(DIR, { recursive: true });
 interface Config {
   repo: string | null;
   maxAgents: number;
+  projectHooks: boolean; // run the repo's own Claude Code hooks (e.g. an auto-push Stop hook)
 }
 
 const DEFAULT_RULES = `# Rules every MindView agent follows
@@ -32,9 +33,9 @@ promo/reels raw/
 
 export function readConfig(): Config {
   try {
-    return { repo: null, maxAgents: 4, ...JSON.parse(readFileSync(CONFIG, 'utf8')) };
+    return { repo: null, maxAgents: 4, projectHooks: false, ...JSON.parse(readFileSync(CONFIG, 'utf8')) };
   } catch {
-    return { repo: null, maxAgents: 4 };
+    return { repo: null, maxAgents: 4, projectHooks: false };
   }
 }
 

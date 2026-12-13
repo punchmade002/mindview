@@ -1,8 +1,15 @@
 // One agent = one Claude Code session (through the Agent SDK) in its own git worktree.
 
 import { randomUUID } from 'node:crypto';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { basename, join } from 'node:path';
+import { z } from 'zod';
 import {
+  createSdkMcpServer,
   query,
+  tool,
+  type SDKSystemMessage,
   type CanUseTool,
   type HookCallback,
   type PermissionResult,
@@ -10,10 +17,19 @@ import {
   type SDKMessage,
   type SDKUserMessage,
 } from '@anthropic-ai/claude-agent-sdk';
-import type { AgentStatus, AgentView, Ask, ChatItem, PlanLimits } from '../shared/types';
+import type { AgentKind, AgentStatus, AgentView, Ask, ChatItem, ContextReport, PlanLimits } from '../shared/types';
 import { agentEnv } from './env';
 import { changedCount } from './git';
-import { fenced, readFence, readRules } from './store';
+import { KINDS } from './kinds';
+import { fenced, readConfig, readFence, readRules } from './store';
+
+export type Scraper = (url: string) => Promise<string>;
+export const TRANSCRIPTS = join(homedir(), '.mindview', 'transcripts');
+
+// Permission rules that back up the PreToolUse guard: they hold even if a hook cannot run.
+const ASK_RULES = ['git push', 'gh pr create', 'gh pr merge', 'gh release', 'gh repo create', 'vercel', 'supabase db push', 'supabase db reset', 'supabase migration up', 'supabase functions deploy', 'npm publish', 'pnpm publish', 'yarn publish', 'stripe'].map(
+  (c) => `Bash(${c}:*)`,
+);
 
 // Commands that reach outside the machine. They always wait for the user,
 // even where the user's own Claude Code settings would allow them.
@@ -104,6 +120,9 @@ export class Agent {
   private q: Query | null = null;
   private pending = new Map<string, (r: PermissionResult) => void>();
   private turnError: string | null = null;
+  private init: SDKSystemMessage | null = null;
+  private appended = '';
+  private projectHooks = false;
 
   constructor(
     readonly task: string,
@@ -113,12 +132,15 @@ export class Agent {
     readonly port: number,
     private readonly claudePath: string,
     private readonly hooks: AgentHooks,
+    readonly kind: AgentKind = 'builder',
+    private readonly extra: { dirs?: string[]; scrape?: Scraper } = {},
   ) {}
 
   view(): AgentView {
     return {
       id: this.id,
       n: this.n,
+      kind: this.kind,
       task: this.task,
       repo: this.repo,
       worktree: this.worktree,
@@ -159,6 +181,19 @@ export class Agent {
           },
         };
       }
+      const only = KINDS[this.kind].writeOnlyUnder;
+      if (only && input.tool_name === 'Write') {
+        const fp = typeof ti.file_path === 'string' ? ti.file_path : '';
+        if (!fp.startsWith(join(this.worktree, only))) {
+          return {
+            hookSpecificOutput: {
+              hookEventName: 'PreToolUse',
+              permissionDecision: 'deny',
+              permissionDecisionReason: `As a ${this.kind} you only write under ${only} in your worktree.`,
+            },
+          };
+        }
+      }
       if (input.tool_name === 'Bash') {
         const cmd = typeof ti.command === 'string' ? ti.command : '';
         const out = OUTWARD.find(([re]) => re.test(cmd));
@@ -198,6 +233,28 @@ export class Agent {
         this.hooks.ask(ask);
       });
 
+    const profile = KINDS[this.kind];
+    this.projectHooks = readConfig().projectHooks;
+    this.appended = [`You are agent ${this.n} in MindView, a ${profile.label.toLowerCase()}, working in your own git worktree on branch ${this.branch}.`, profile.prompt, readRules()]
+      .filter(Boolean)
+      .join('\n\n');
+    const mcpServers =
+      profile.scrape && this.extra.scrape
+        ? {
+            web: createSdkMcpServer({
+              name: 'web',
+              tools: [
+                tool(
+                  'scrape',
+                  'Open a web page in a real browser (runs its JavaScript) and return its title, visible text and links. Use for pages WebFetch cannot read.',
+                  { url: z.string().url() },
+                  async ({ url }) => ({ content: [{ type: 'text' as const, text: await this.extra.scrape!(url) }] }),
+                ),
+              ],
+            }),
+          }
+        : undefined;
+
     this.q = query({
       prompt: this.inbox,
       options: {
@@ -205,14 +262,17 @@ export class Agent {
         pathToClaudeCodeExecutable: this.claudePath,
         env: agentEnv({ MINDVIEW_PORT: String(this.port), PORT: String(this.port) }),
         settingSources: ['user', 'project', 'local'],
-        systemPrompt: {
-          type: 'preset',
-          preset: 'claude_code',
-          append: `You are agent ${this.n} in MindView, working in your own git worktree on branch ${this.branch}.\n${readRules()}`,
-        },
+        // The repo's own hooks (barebones' auto-push Stop hook, say) are off unless the user turns them on.
+        // MindView's guard below still runs: it is registered by this process, and the ask rules back it up.
+        settings: { ...(this.projectHooks ? {} : { disableAllHooks: true }), permissions: { ask: ASK_RULES } },
+        systemPrompt: { type: 'preset', preset: 'claude_code', append: this.appended },
+        additionalDirectories: this.extra.dirs,
+        disallowedTools: profile.disallowedTools.length ? profile.disallowedTools : undefined,
+        allowedTools: profile.freeTools.length ? profile.freeTools : undefined,
+        mcpServers,
         enableFileCheckpointing: true,
         canUseTool,
-        hooks: { PreToolUse: [{ hooks: [guard] }] },
+        hooks: { PreToolUse: [{ hooks: [guard], onFailure: 'block' }] },
       },
     });
     this.send(this.task);
@@ -231,6 +291,10 @@ export class Agent {
 
   private async handle(m: SDKMessage) {
     switch (m.type) {
+      case 'system': {
+        if (m.subtype === 'init') this.init = m;
+        return;
+      }
       case 'assistant': {
         if (m.parent_tool_use_id) return; // subagent chatter stays inside its tool call
         if (m.error) {
@@ -258,6 +322,7 @@ export class Agent {
         } catch {
           /* older CLI */
         }
+        this.saveTranscript();
         const err = this.turnError;
         this.turnError = null;
         if (err === 'authentication_failed') this.set('error', 'Claude Code is not signed in. Run claude /login in a terminal, then message this agent again');
@@ -317,6 +382,107 @@ export class Agent {
     this.add({ kind: 'note', text: 'Files restored to before your last message.', at: Date.now() });
     this.hooks.changed();
     return { ok: true };
+  }
+
+  // For the educator: a plain transcript of every agent, rewritten after each turn.
+  private saveTranscript() {
+    try {
+      const dir = join(TRANSCRIPTS, basename(this.repo));
+      mkdirSync(dir, { recursive: true });
+      const body = this.items.map((i) => `## ${i.kind} · ${new Date(i.at).toISOString()}\n\n${i.text}\n`).join('\n');
+      writeFileSync(join(dir, `${this.branch.replace(/[^\w.-]+/g, '_')}.md`), `# ${this.kind}: ${this.task}\n\nBranch ${this.branch}\n\n${body}`);
+    } catch {
+      /* a transcript is a convenience; never stop the agent over it */
+    }
+  }
+
+  // Everything that shapes this agent's behaviour, read live from its session.
+  async contextReport(): Promise<ContextReport> {
+    const fence = readFence().map(String);
+    const r: ContextReport = {
+      kind: this.kind,
+      model: this.init?.model ?? null,
+      permissionMode: this.init?.permissionMode ?? null,
+      cwd: this.worktree,
+      branch: this.branch,
+      claudeVersion: this.init?.claude_code_version ?? null,
+      outputStyle: this.init?.output_style ?? null,
+      projectHooks: this.projectHooks,
+      used: null,
+      max: null,
+      autoCompactAt: null,
+      categories: [],
+      promptSections: [],
+      mindviewPrompt: this.appended,
+      memory: [],
+      tools: [],
+      mcp: [],
+      skills: [],
+      subagents: [],
+      hooks: [],
+      permissions: [],
+      fence,
+      messages: [],
+    };
+    if (!this.q) return { ...r, error: 'The session has not started.' };
+    try {
+      const c = await this.q.getContextUsage({ detail: 'full' });
+      r.used = c.totalTokens;
+      r.max = c.maxTokens;
+      r.autoCompactAt = c.isAutoCompactEnabled ? (c.autoCompactThreshold ?? null) : null;
+      r.model = c.model || r.model;
+      r.categories = c.categories.map((x) => ({ name: x.name, tokens: x.tokens, kind: x.kind }));
+      r.promptSections = c.systemPromptSections ?? [];
+      r.memory = c.memoryFiles.map((f) => {
+        let text: string | null = null;
+        try {
+          text = fenced(f.path, readFence()) ? null : readFileSync(f.path, 'utf8').slice(0, 40000);
+        } catch {
+          /* unreadable */
+        }
+        return { ...f, text };
+      });
+      r.tools = (c.systemTools ?? []).map((t) => ({ name: t.name, tokens: t.tokens }));
+      const byServer = new Map<string, { tools: number; tokens: number }>();
+      for (const t of c.mcpTools) {
+        const e = byServer.get(t.serverName) ?? { tools: 0, tokens: 0 };
+        e.tools += 1;
+        e.tokens += t.tokens;
+        byServer.set(t.serverName, e);
+      }
+      r.mcp = [...byServer].map(([server, e]) => ({ server, ...e }));
+      r.skills = (c.skills?.skillFrontmatter ?? []).map((k) => ({ name: k.name, source: k.pluginName ?? k.source, tokens: k.tokens }));
+      r.subagents = c.agents.map((a) => ({ name: a.agentType, source: a.source, tokens: a.tokens }));
+      const mb = c.messageBreakdown;
+      if (mb)
+        r.messages = [
+          { name: 'Your messages', tokens: mb.userMessageTokens },
+          { name: 'Its replies', tokens: mb.assistantMessageTokens },
+          { name: 'Tool calls', tokens: mb.toolCallTokens },
+          { name: 'Tool results', tokens: mb.toolResultTokens },
+          { name: 'Attachments', tokens: mb.attachmentTokens },
+        ].filter((x) => x.tokens > 0);
+    } catch (e) {
+      r.error = `Could not read context: ${e instanceof Error ? e.message : String(e)}`;
+    }
+    // Not in the SDK's published types yet; both answer the CLI's /hooks and /permissions views.
+    const q = this.q as Query & {
+      getHooksListing?: () => Promise<{ hooks: { event: string; sourceLabel: string; commandText: string; disabled?: true }[]; policy: { allDisabled: boolean } }>;
+      listPermissionRules?: () => Promise<{ state: { rules: { behavior: string; rule: string; source: string; notInEffect?: boolean }[] } }>;
+    };
+    try {
+      const h = await q.getHooksListing?.();
+      r.hooks = (h?.hooks ?? []).map((x) => ({ event: x.event, source: x.sourceLabel, text: x.commandText, off: !!x.disabled || !!h?.policy.allDisabled }));
+    } catch {
+      /* older CLI */
+    }
+    try {
+      const p = await q.listPermissionRules?.();
+      r.permissions = (p?.state.rules ?? []).filter((x) => !x.notInEffect).map((x) => ({ behavior: x.behavior, rule: x.rule, source: x.source }));
+    } catch {
+      /* older CLI */
+    }
+    return r;
   }
 
   close() {

@@ -1,12 +1,14 @@
 // MindView main process: the window, IPC, the fleet, the coordinator and a shell per agent.
 
 import { app, BrowserWindow, dialog, ipcMain, shell } from 'electron';
-import { writeFileSync } from 'node:fs';
+import { readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { createRequire } from 'node:module';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { IPty } from 'node-pty';
-import type { ChatItem, FleetSnapshot, Setup } from '../shared/types';
+import type { AgentKind, ChatItem, FleetSnapshot, Setup } from '../shared/types';
+import { TRANSCRIPTS } from './agent';
 import { Coordinator } from './coordinator';
 import { findClaude } from './env';
 import { Fleet } from './fleet';
@@ -25,11 +27,68 @@ function loadPty(): typeof import('node-pty') {
 let win: BrowserWindow | null = null;
 const send = (channel: string, ...args: unknown[]) => win?.webContents.send(channel, ...args);
 
+// The researchers' web scraper: a hidden, sandboxed window with its own cookie jar renders the page,
+// so JavaScript-built sites come back as readable text. One page at a time.
+let scraping = Promise.resolve('');
+function scrape(url: string): Promise<string> {
+  const run = async () => {
+    if (!/^https?:\/\//.test(url)) return 'Only http and https pages can be scraped.';
+    const w = new BrowserWindow({ show: false, width: 1280, height: 900, webPreferences: { partition: 'scraper', sandbox: true, contextIsolation: true, javascript: true } });
+    w.webContents.setAudioMuted(true);
+    w.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+    try {
+      await Promise.race([w.loadURL(url), new Promise((_, no) => setTimeout(() => no(new Error('timed out after 25s')), 25000))]);
+      await new Promise((r) => setTimeout(r, 1200)); // let client-side rendering settle
+      const page = (await w.webContents.executeJavaScript(
+        `({ title: document.title, url: location.href, text: document.body ? document.body.innerText : '', links: [...document.querySelectorAll('a[href]')].slice(0, 150).map(a => (a.innerText.trim().slice(0, 80) || '-') + ' -> ' + a.href) })`,
+      )) as { title: string; url: string; text: string; links: string[] };
+      return `# ${page.title}\n${page.url}\n\n${page.text.replace(/\n{3,}/g, '\n\n').slice(0, 60000)}\n\n## Links\n${page.links.join('\n')}`;
+    } catch (e) {
+      return `Could not scrape ${url}: ${e instanceof Error ? e.message : String(e)}`;
+    } finally {
+      w.destroy();
+    }
+  };
+  scraping = scraping.then(run, run);
+  return scraping;
+}
+
 const claudePath = findClaude();
 const fleet = new Fleet(
   (s: FleetSnapshot) => send('fleet', s),
   (id: string, item: ChatItem) => send('chat', id, item),
+  scrape,
 );
+
+// The educator runs once a day on the chosen repo, when there is room under the agent cap.
+const STATE = join(homedir(), '.mindview', 'state.json');
+function educatorDue(): boolean {
+  try {
+    return Date.now() - (JSON.parse(readFileSync(STATE, 'utf8')).lastEducator ?? 0) > 24 * 3600e3;
+  } catch {
+    return true;
+  }
+}
+// Only worth a run when some agent worked on this repo in the last day.
+function recentWork(repo: string): boolean {
+  try {
+    const dir = join(TRANSCRIPTS, basename(repo));
+    return readdirSync(dir).some((f) => Date.now() - statSync(join(dir, f)).mtimeMs < 24 * 3600e3);
+  } catch {
+    return false;
+  }
+}
+async function dailyEducator() {
+  const repo = readConfig().repo;
+  if (!repo || !claudePath || !educatorDue() || !recentWork(repo)) return;
+  try {
+    await fleet.spawn('', repo, claudePath, 'educator');
+    writeFileSync(STATE, JSON.stringify({ lastEducator: Date.now() }));
+  } catch {
+    /* at the cap: try again next hour */
+  }
+}
+setInterval(() => void dailyEducator(), 3600e3);
 let coordinator: Coordinator | null = null;
 const ptys = new Map<string, IPty>();
 
@@ -87,12 +146,13 @@ ipcMain.handle('pickRepo', async () => {
   return dir;
 });
 
-ipcMain.handle('spawn', async (_e, task: string) => {
+ipcMain.handle('spawn', async (_e, task: string, kind: AgentKind = 'builder') => {
   const repo = readConfig().repo;
   if (!claudePath) return { ok: false, error: 'Claude Code is not installed. Install it, run claude /login once, then restart MindView.' };
   if (!repo) return { ok: false, error: 'Choose a repo first: type /repo.' };
   try {
-    await fleet.spawn(task, repo, claudePath);
+    await fleet.spawn(task, repo, claudePath, kind);
+    if (kind === 'educator') writeFileSync(STATE, JSON.stringify({ lastEducator: Date.now() }));
     return { ok: true };
   } catch (e) {
     return { ok: false, error: e instanceof Error ? e.message : String(e) };
@@ -113,6 +173,7 @@ ipcMain.handle('diff', async (_e, id: string) => {
   return a ? (await import('./git')).diff(a.worktree) : '';
 });
 ipcMain.handle('chat', (_e, id: string) => fleet.get(id)?.items ?? []);
+ipcMain.handle('context', async (_e, id: string) => (await fleet.get(id)?.contextReport()) ?? null);
 ipcMain.handle('ask', async (_e, question: string) => {
   if (!claudePath) return 'Claude Code is not installed, so the coordinator cannot answer yet.';
   coordinator ??= new Coordinator(fleet, claudePath, readConfig().repo ?? app.getPath('home'));
@@ -146,7 +207,10 @@ ipcMain.on('openExternal', (_e, url: string) => {
   if (/^https?:\/\//.test(url)) void shell.openExternal(url);
 });
 
-app.whenReady().then(createWindow);
+app.whenReady().then(() => {
+  createWindow();
+  setTimeout(() => void dailyEducator(), 60e3);
+});
 app.on('window-all-closed', () => app.quit());
 app.on('before-quit', () => {
   for (const p of ptys.values()) p.kill();
