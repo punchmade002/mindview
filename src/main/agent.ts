@@ -74,7 +74,7 @@ class Inbox implements AsyncIterable<SDKUserMessage> {
   }
 }
 
-function summarize(tool: string, input: Record<string, unknown>): string {
+export function summarize(tool: string, input: Record<string, unknown>): string {
   const s = (k: string) => (typeof input[k] === 'string' ? (input[k] as string) : '');
   switch (tool) {
     case 'Bash':
@@ -133,8 +133,15 @@ export class Agent {
     private readonly claudePath: string,
     private readonly hooks: AgentHooks,
     readonly kind: AgentKind = 'builder',
-    private readonly extra: { dirs?: string[]; scrape?: Scraper } = {},
-  ) {}
+    private readonly extra: { dirs?: string[]; scrape?: Scraper; resume?: { sessionId: string; fork: boolean; items: ChatItem[] } } = {},
+  ) {
+    if (extra.resume) this.items = [...extra.resume.items, { kind: 'note', text: extra.resume.fork ? 'Forked into MindView. The original session keeps running where it was.' : 'Brought into MindView.', at: Date.now() }];
+  }
+  sessionId: string | null = null;
+  // Only worktrees MindView made are ever removed on archive; an adopted session works in the user's own folder.
+  get owned() {
+    return !this.extra.resume;
+  }
 
   view(): AgentView {
     return {
@@ -270,12 +277,14 @@ export class Agent {
         disallowedTools: profile.disallowedTools.length ? profile.disallowedTools : undefined,
         allowedTools: profile.freeTools.length ? profile.freeTools : undefined,
         mcpServers,
+        ...(this.extra.resume ? { resume: this.extra.resume.sessionId, forkSession: this.extra.resume.fork } : {}),
         enableFileCheckpointing: true,
         canUseTool,
         hooks: { PreToolUse: [{ hooks: [guard], onFailure: 'block' }] },
       },
     });
-    this.send(this.task);
+    if (this.extra.resume) this.set('idle', 'Brought into MindView. Message it to carry on');
+    else this.send(this.task);
     void this.pump();
   }
 
@@ -292,7 +301,10 @@ export class Agent {
   private async handle(m: SDKMessage) {
     switch (m.type) {
       case 'system': {
-        if (m.subtype === 'init') this.init = m;
+        if (m.subtype === 'init') {
+          this.init = m;
+          this.sessionId = m.session_id;
+        }
         return;
       }
       case 'assistant': {

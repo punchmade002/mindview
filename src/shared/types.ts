@@ -30,6 +30,8 @@ export interface AgentView {
   filesChanged: number;
   checkpoints: number;
   serverUp: boolean;
+  // Set for a Claude Code session running outside MindView (terminal, desktop app, claude --bg).
+  outside?: { kind: 'interactive' | 'background'; pid: number | null; jobId: string | null; canAdopt: boolean };
 }
 
 export interface Ask {
@@ -102,6 +104,7 @@ export interface MindViewApi {
   send(agentId: string, text: string): Promise<void>;
   answer(askId: string, allow: boolean, message?: string): Promise<void>;
   stop(agentId: string): Promise<void>;
+  adopt(agentId: string): Promise<string>; // bring an outside session into MindView
   archive(agentId: string): Promise<string>;
   undo(agentId: string): Promise<{ ok: boolean; error?: string }>;
   diff(agentId: string): Promise<string>;

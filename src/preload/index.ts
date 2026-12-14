@@ -16,6 +16,7 @@ const api: MindViewApi = {
   send: (id, text) => ipcRenderer.invoke('send', id, text),
   answer: (askId, allow, message) => ipcRenderer.invoke('answer', askId, allow, message),
   stop: (id) => ipcRenderer.invoke('stop', id),
+  adopt: (id) => ipcRenderer.invoke('adopt', id),
   archive: (id) => ipcRenderer.invoke('archive', id),
   undo: (id) => ipcRenderer.invoke('undo', id),
   diff: (id) => ipcRenderer.invoke('diff', id),

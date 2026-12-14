@@ -35,6 +35,8 @@ Approvals: when an agent needs permission, the question appears above the ask li
 
 Each class of agent has its own arm design: builders are dots, researchers capsules, educators diamonds, heretics chevrons. Lit units show context used.
 
+Sessions already running: on startup, and every 10 seconds after, MindView asks your Claude Code (`claude agents --json`) for sessions running outside it, in a terminal, the desktop app or `claude --bg`, and shows them as ring arms after its own agents. Open one to read its transcript, diff and shell. MindView never types into them. **Bring into MindView** resumes the conversation as a MindView agent: a terminal session is forked, so the original keeps running; a background session is stopped first and continued here. Archiving an adopted agent never deletes its folder.
+
 Context tab: everything that shapes one agent's behaviour, read live from its session: the context window by category, system prompt sections, MindView's added instructions, project memory files (CLAUDE.md) with their text, skills, subagents, MCP servers, tools, hooks, permission rules and the privacy fence.
 
 Repo hooks are off: MindView agents do not run the repo's own Claude Code hooks, so an auto-push Stop hook cannot push. Set `"projectHooks": true` in `~/.mindview/config.json` to run them. MindView's own guard still runs, backed by permission rules.

@@ -13,6 +13,14 @@ async function git(cwd: string, args: string[]): Promise<string> {
   return stdout;
 }
 
+export async function currentBranch(dir: string): Promise<string | null> {
+  try {
+    return (await git(dir, ['rev-parse', '--abbrev-ref', 'HEAD'])).trim() || null;
+  } catch {
+    return null;
+  }
+}
+
 export async function isRepo(dir: string): Promise<boolean> {
   try {
     return (await git(dir, ['rev-parse', '--is-inside-work-tree'])).trim() === 'true';

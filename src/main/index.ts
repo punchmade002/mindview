@@ -169,11 +169,12 @@ ipcMain.handle('archive', (_e, id: string) => {
 });
 ipcMain.handle('undo', async (_e, id: string) => (await fleet.get(id)?.undo()) ?? { ok: false, error: 'No such agent' });
 ipcMain.handle('diff', async (_e, id: string) => {
-  const a = fleet.get(id);
+  const a = fleet.find(id);
   return a ? (await import('./git')).diff(a.worktree) : '';
 });
-ipcMain.handle('chat', (_e, id: string) => fleet.get(id)?.items ?? []);
-ipcMain.handle('context', async (_e, id: string) => (await fleet.get(id)?.contextReport()) ?? null);
+ipcMain.handle('chat', (_e, id: string) => fleet.find(id)?.items ?? []);
+ipcMain.handle('context', async (_e, id: string) => (await fleet.find(id)?.contextReport()) ?? null);
+ipcMain.handle('adopt', (_e, id: string) => (claudePath ? fleet.adopt(id, claudePath) : 'Claude Code is not installed.'));
 ipcMain.handle('ask', async (_e, question: string) => {
   if (!claudePath) return 'Claude Code is not installed, so the coordinator cannot answer yet.';
   coordinator ??= new Coordinator(fleet, claudePath, readConfig().repo ?? app.getPath('home'));
@@ -182,7 +183,7 @@ ipcMain.handle('ask', async (_e, question: string) => {
 ipcMain.handle('addRule', (_e, text: string) => addRule(text));
 
 ipcMain.handle('ptyOpen', (_e, id: string, cols: number, rows: number) => {
-  const a = fleet.get(id);
+  const a = fleet.find(id);
   if (!a || ptys.has(id)) return;
   let p: IPty;
   try {
@@ -191,7 +192,7 @@ ipcMain.handle('ptyOpen', (_e, id: string, cols: number, rows: number) => {
     cols,
     rows,
     cwd: a.worktree,
-    env: { ...process.env, MINDVIEW_PORT: String(a.port), PORT: String(a.port) } as Record<string, string>,
+    env: { ...process.env, ...('port' in a && a.port ? { MINDVIEW_PORT: String(a.port), PORT: String(a.port) } : {}) } as Record<string, string>,
     });
   } catch (e) {
     send('pty', id, `The shell could not start: ${String(e)}\r\nRun npm run rebuild in the mindview folder.\r\n`);
@@ -209,6 +210,7 @@ ipcMain.on('openExternal', (_e, url: string) => {
 
 app.whenReady().then(() => {
   createWindow();
+  if (claudePath) fleet.startScanning(claudePath); // pick up Claude Code sessions already running
   setTimeout(() => void dailyEducator(), 60e3);
 });
 app.on('window-all-closed', () => app.quit());

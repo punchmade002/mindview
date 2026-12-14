@@ -16,6 +16,7 @@ const $ = <T extends HTMLElement = HTMLElement>(s: string) => document.querySele
 const esc = (s: unknown) => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]!);
 const C = { ink: 'oklch(.95 .004 280)', line: 'oklch(.36 .008 280)', hot: 'oklch(.7 .19 15)' };
 const KL: Record<AgentKind, string> = { builder: 'Builder', researcher: 'Researcher', educator: 'Educator', heretic: 'Heretic' };
+const kindOf = (a: AgentView) => (a.outside ? (a.outside.kind === 'background' ? 'Outside MindView, background' : 'Outside MindView, terminal') : KL[a.kind]);
 const LBL: Record<AgentView['status'], string> = { starting: 'Starting', working: 'Working', waiting: 'Waiting on you', idle: 'Idle', stopped: 'Stopped', error: 'Error' };
 
 let setup: Setup;
@@ -60,7 +61,7 @@ function draw() {
       fade = hover && !on,
       w = a.status === 'waiting';
     let d = '';
-    for (let j = 0; j < k; j++) d += unit(a.kind, R0 + j * st, j, j < lit, st);
+    for (let j = 0; j < k; j++) d += a.outside ? ring(R0 + j * st, j, j < lit) : unit(a.kind, R0 + j * st, j, j < lit, st);
     if (w) d += `<circle cx="${RM + 40}" cy="0" r="7" fill="${C.hot}"/>`;
     const dim = a.status === 'idle' || a.status === 'stopped' ? 0.55 : 1;
     g += `<g transform="rotate(${ang})" class="arm" data-id="${a.id}" style="cursor:pointer" opacity="${fade ? 0.25 : dim}">${d}<rect x="${R0 - 20}" y="-40" width="${RM - R0 + 80}" height="80" fill="transparent"/></g>`;
@@ -91,6 +92,10 @@ function unit(kind: AgentKind, x: number, j: number, lit: boolean, st: number): 
     return `<polyline points="${x - w / 2},${-h} ${x + w / 2},0 ${x - w / 2},${h}" fill="none" stroke="${lit ? C.ink : C.line}" stroke-width="${lit ? 8 : 3}" stroke-linejoin="miter" stroke-linecap="square"/>`;
   }
   return `<circle cx="${x}" cy="0" r="${lit ? 18 - j * 0.8 : 11 - j * 0.45}" ${paint}/>`;
+}
+// Sessions running outside MindView: rings, so they read as watched rather than run here.
+function ring(x: number, j: number, lit: boolean): string {
+  return `<circle cx="${x}" cy="0" r="${lit ? 15 - j * 0.65 : 11 - j * 0.45}" fill="none" stroke="${lit ? C.ink : C.line}" stroke-width="${lit ? 6 : 3}"/>`;
 }
 function sizeText() {
   const fs = (17 * 1120) / (svg.clientWidth || 600);
@@ -130,13 +135,15 @@ function renderRead() {
     el.innerHTML = snap.agents.length ? `<div class="st">${snap.agents.length} agents · ${usd(cost)} in API terms</div>` : '';
     return;
   }
-  el.innerHTML = `<div><h2>${a.n} <span class="kind">${KL[a.kind]}</span></h2><div class="st ${a.status}">${LBL[a.status]}. ${esc(a.last)}</div></div>
+  el.innerHTML = `<div><h2>${a.n} <span class="kind">${kindOf(a)}</span></h2><div class="st ${a.status}">${LBL[a.status]}. ${esc(a.last)}</div></div>
   <div class="sel">${esc(a.task)}</div>
   <dl>
    <div><dt>Context</dt><dd>${a.context ? `<span class="num">${Math.round(a.context.used / 1000)}k / ${Math.round(a.context.max / 1000)}k</span><div class="bar"><b class="${pct(a) > 0.8 ? 'hot' : ''}" style="width:${pct(a) * 100}%"></b></div>` : '<span class="dim">After its first reply</span>'}</dd></div>
    <div><dt>Files changed</dt><dd>${a.filesChanged}</dd></div>
-   <div><dt>Where</dt><dd><code>${esc(a.branch)}</code><br><code>localhost:${a.port}</code> <span class="dim">${a.serverUp ? 'serving' : 'no server yet'}</span></dd></div>
-   <div><dt>Cost</dt><dd><span class="num">${usd(a.costUsd)}</span> <span class="dim">API equivalent, on your plan</span></dd></div>
+   ${a.outside
+     ? `<div><dt>Where</dt><dd><code>${esc(a.worktree)}</code>${a.branch ? `<br><code>${esc(a.branch)}</code>` : ''}</dd></div>`
+     : `<div><dt>Where</dt><dd><code>${esc(a.branch)}</code><br><code>localhost:${a.port}</code> <span class="dim">${a.serverUp ? 'serving' : 'no server yet'}</span></dd></div>
+   <div><dt>Cost</dt><dd><span class="num">${usd(a.costUsd)}</span> <span class="dim">API equivalent, on your plan</span></dd></div>`}
   </dl>`;
 }
 function renderPlan() {
@@ -319,7 +326,7 @@ $('#dclose').onclick = closeDrawer;
 async function openAgent(id: string, t: Tab = 'chat') {
   open = { agent: id };
   tab = t;
-  if (!chats.has(id)) chats.set(id, await mv.chat(id));
+  if (!chats.has(id) || byId(id)?.outside) chats.set(id, await mv.chat(id));
   renderDrawer();
   showDrawer();
 }
@@ -339,7 +346,15 @@ const TAB_KEYS: Record<string, Tab> = { c: 'chat', d: 'diff', t: 'shell', b: 'br
 function renderHead(a: AgentView) {
   $('#dtitle').textContent = String(a.n);
   $('#dsub').className = 'st ' + a.status;
-  $('#dsub').textContent = `${KL[a.kind]} · ${LBL[a.status]}. ${a.task}`;
+  $('#dsub').textContent = `${kindOf(a)} · ${LBL[a.status]}. ${a.task}`;
+  if (a.outside) {
+    if (tab === 'browser') tab = 'chat';
+    $('#hdact').innerHTML = `<code class="dim">${esc(a.worktree)}</code>${a.outside.canAdopt ? `<button class="tb go" data-act="adopt">Bring into MindView</button>` : ''}`;
+    $('#tabs').innerHTML = TABS.filter((t) => t[0] !== 'browser')
+      .map((t) => `<button class="tb" role="tab" data-tab="${t[0]}" aria-selected="${tab === t[0]}">${t[1]}</button>`)
+      .join('');
+    return;
+  }
   $('#hdact').innerHTML = `<code class="dim">${esc(a.branch)} · :${a.port}</code><button class="tb" data-act="undo" ${a.checkpoints ? '' : 'disabled'}>Undo last message</button><button class="tb" data-act="stop">Stop</button><button class="tb" data-act="archive">Archive</button>`;
   $('#tabs').innerHTML = TABS.map((t) => `<button class="tb" role="tab" data-tab="${t[0]}" aria-selected="${tab === t[0]}" title="Key ${Object.keys(TAB_KEYS).find((k) => TAB_KEYS[k] === t[0])!.toUpperCase()}">${t[1]}</button>`).join('');
 }
@@ -351,13 +366,17 @@ function renderDrawer() {
     if (!a) return closeDrawer();
     renderHead(a);
     if (tab === 'chat') {
-      m.innerHTML = `<div class="cw"><div id="dbody"></div><div id="rail"><div id="thumb"></div></div></div><form id="dsend"><input id="dq" placeholder="Message agent ${a.n}" aria-label="Message this agent"></form>`;
+      m.innerHTML = `<div class="cw"><div id="dbody"></div><div id="rail"><div id="thumb"></div></div></div>${
+        a.outside
+          ? `<div id="dsend" class="dim">${a.outside.kind === 'background' ? 'This runs as a background session.' : 'This runs in your terminal.'} Bring it into MindView to message it here.</div>`
+          : `<form id="dsend"><input id="dq" placeholder="Message agent ${a.n}" aria-label="Message this agent"></form>`
+      }`;
       const b = $('#dbody');
       b.innerHTML = (chats.get(a.id) ?? []).map((i) => line(i, a)).join('');
       b.scrollTop = b.scrollHeight;
       b.addEventListener('scroll', rail);
       requestAnimationFrame(rail);
-      $('#dsend').addEventListener('submit', (e) => {
+      if (!a.outside) $('#dsend').addEventListener('submit', (e) => {
         e.preventDefault();
         const inp = $<HTMLInputElement>('#dq'),
           v = inp.value.trim();
@@ -365,7 +384,7 @@ function renderDrawer() {
         inp.value = '';
         void mv.send(a.id, v);
       });
-      $('#dq').focus();
+      document.getElementById('dq')?.focus();
     } else if (tab === 'diff') {
       m.innerHTML = `<div class="pane diff" id="dpane"><div class="dim">Loading…</div></div>`;
       void mv.diff(a.id).then((d) => {
@@ -478,6 +497,11 @@ $('#hdact').addEventListener('click', async (e) => {
     if (!r.ok) say(`Could not undo ${who(a)}: ${esc(r.error)}`);
   }
   if (b.dataset.act === 'stop') await mv.stop(a.id);
+  if (b.dataset.act === 'adopt') {
+    (b as HTMLButtonElement).disabled = true;
+    say(esc(await mv.adopt(a.id)));
+    closeDrawer();
+  }
   if (b.dataset.act === 'archive') {
     const msg = await mv.archive(a.id);
     say(esc(msg));
@@ -588,7 +612,10 @@ document.addEventListener('pointerdown', (e) => {
 mv.onFleet((s) => {
   const before = new Set(snap.agents.map((a) => a.id));
   snap = s;
-  for (const a of s.agents) if (!before.has(a.id) && before.size) say(`Started ${who(a)} on <code>${esc(a.branch)}</code>, port ${a.port}.`);
+  const fresh = s.agents.filter((a) => !before.has(a.id));
+  for (const a of fresh) if (!a.outside && before.size) say(`Started ${who(a)} on <code>${esc(a.branch)}</code>, port ${a.port}.`);
+  const found = fresh.filter((a) => a.outside);
+  if (found.length) say(`Found ${found.length === 1 ? 'a Claude Code session' : found.length + ' Claude Code sessions'} already running outside MindView: ${found.map(who).join(', ')}. Open one to read it, or bring it in.`);
   draw();
   renderRead();
   renderPlan();
@@ -596,8 +623,16 @@ mv.onFleet((s) => {
   placeholder();
   if (open?.agent) {
     const a = byId(open.agent);
-    if (a) renderHead(a);
-    else closeDrawer();
+    if (!a) closeDrawer();
+    else {
+      renderHead(a);
+      if (a.outside && tab === 'chat')
+        void mv.chat(a.id).then((list) => {
+          if ((chats.get(a.id)?.length ?? 0) === list.length) return;
+          chats.set(a.id, list);
+          if (open?.agent === a.id && tab === 'chat') renderDrawer();
+        });
+    }
   }
 });
 mv.onChat((id, item) => {

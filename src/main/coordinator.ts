@@ -24,12 +24,12 @@ export class Coordinator {
 
   private start() {
     const fleet = this.fleet;
-    const byN = (n: number) => fleet.agents.find((a) => a.n === n);
+    const byN = (n: number) => fleet.byN(n);
     const server = createSdkMcpServer({
       name: 'fleet',
       tools: [
         tool('list_agents', 'Every agent: number, task, status, what it is doing now, cost, context, files changed, port, branch, and asks waiting on the user.', {}, async () =>
-          text(JSON.stringify({ agents: fleet.agents.map((a) => a.view()), asks: fleet.asks, limits: fleet.limits }, null, 1)),
+          text(JSON.stringify(fleet.snapshot(), null, 1)),
         ),
         tool('agent_chat', 'The latest messages of one agent, by its number.', { n: z.number().int(), last: z.number().int().min(1).max(80).optional() }, async ({ n, last }) => {
           const a = byN(n);
